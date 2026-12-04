@@ -7,10 +7,13 @@ It does not talk to Anna's Archive directly. Instead it talks to a small
 self-hosted companion service,
 [annas-archive-api](https://github.com/bitesized/annas-archive-api), which
 handles scraping search results and proxying authenticated fast-download
-requests.
+requests. The service only hands back a download link: the book itself is
+fetched by the device straight from Anna's Archive's download server.
 
 ```
 KOReader plugin  ──HTTP──▶  annas-archive-api  ──HTTPS──▶  Anna's Archive
+       │                                                    (search, link)
+       └────────────────HTTPS (book file)────────────────▶  download server
 ```
 
 ## Requirements

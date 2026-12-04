@@ -13,6 +13,7 @@ local json = require("json")
 local http = require("socket.http")
 local socketutil = require("socketutil")
 local lfs = require("libs/libkoreader-lfs")
+local ffiutil = require("ffi/util")
 local logger = require("logger")
 local _ = require("gettext")
 
@@ -1428,13 +1429,14 @@ end
 local util = require("util")
 local DocumentRegistry = require("document/documentregistry")
 
--- Seconds wget may go without receiving any data before it gives up, and how
--- many attempts it makes. -T is an idle timeout rather than a cap on the whole
--- transfer, so a slow but steady download of a large PDF still completes.
+-- Seconds a book download may go without receiving any data before it gives
+-- up, and how many attempts it makes. This is an idle timeout rather than a
+-- cap on the whole transfer, so a slow but steady download of a large PDF
+-- still completes.
 local DOWNLOAD_TIMEOUT = 30
 local DOWNLOAD_TRIES = 3
 
--- How often the progress dialog checks on the backgrounded wget.
+-- How often the progress dialog checks on the download subprocess.
 local DOWNLOAD_POLL_SECS = 1
 
 -- The file extension comes from the API, so it must not be able to carry a
@@ -1580,7 +1582,8 @@ function AnnaPlugin:startDownload(result, dir, close_results)
     end
 
     -- The API documents `download_url`; `url` is kept as a fallback for older
-    -- servers. Either way it goes to wget, so only plain web URLs are accepted.
+    -- servers. Either way it is fetched over HTTP(S), so only plain web URLs are
+    -- accepted.
     local url = str_field(data.download_url) or str_field(data.url)
     if not url or not url:lower():match("^https?://") then
         UIManager:show(InfoMessage:new{ text = _("No download URL in response.") })
@@ -1591,13 +1594,46 @@ function AnnaPlugin:startDownload(result, dir, close_results)
         dir or self:formatDownloadDir(download_ext(result)), close_results)
 end
 
--- The download runs as a backgrounded wget so the UI stays responsive and
+-- Fetch `url` into the file `part` with KOReader's own LuaSocket/LuaSec,
+-- making up to DOWNLOAD_TRIES attempts. Returns true on success. It blocks,
+-- so it only ever runs in the forked download subprocess.
+--
+-- This used to shell out to wget. On a Kobo that is BusyBox wget, which does
+-- no TLS itself: it pipes the whole transfer through an external
+-- ssl_client/openssl helper, and that crawls along at a few KB/s. LuaSec
+-- does the TLS in-process, in compiled OpenSSL. As with the old wget
+-- `--no-check-certificate`, the certificate is not verified.
+local function fetch_to_file(url, part)
+    local ltn12 = require("ltn12")
+    -- An idle timeout on each socket operation, with no cap on the whole
+    -- transfer, so a slow but steady download still completes.
+    socketutil:set_timeout(DOWNLOAD_TIMEOUT, -1)
+    for attempt = 1, DOWNLOAD_TRIES do
+        local f = io.open(part, "wb")
+        if not f then return false end
+        local pok, ok, code = pcall(http.request, {
+            url = url,
+            method = "GET",
+            -- Closes f itself once the body has been written.
+            sink = ltn12.sink.file(f),
+            headers = { ["User-Agent"] = "KOReader" },
+        })
+        -- On an error the sink may not have closed f; closing twice raises.
+        pcall(io.close, f)
+        if pok and ok and code == 200 then return true end
+        logger.warn("annasarchive: download attempt", attempt, "failed:",
+            tostring(pok and code or ok))
+    end
+    return false
+end
+
+-- The download runs in a forked subprocess so the UI stays responsive and
 -- can show progress and offer Cancel. It writes to a .part file next to the
--- destination, only renamed into place once wget reports success, so a
+-- destination, only renamed into place once the download succeeds, so a
 -- failed or cancelled download never leaves a truncated book behind -- nor
--- touches a file that was already there. An inner shell waits on wget and
--- records its exit status in a marker file, which the poll below picks up;
--- wget's PID goes to a pidfile so Cancel can kill it.
+-- touches a file that was already there. The subprocess records its result
+-- in a status file (0 = success), which the poll below picks up; Cancel
+-- terminates it by PID.
 function AnnaPlugin:downloadToFile(result, url, dir, close_results)
     -- lfs rather than `mkdir -p` in a shell: the folder name may hold anything.
     local ok, mk_err = util.makePath(dir)
@@ -1615,26 +1651,31 @@ function AnnaPlugin:downloadToFile(result, url, dir, close_results)
     local filepath = unique_path(dir, base, ext)
     local part = filepath .. ".part"
 
-    -- The pid and status markers live in the cache rather than beside the
-    -- book, so they never show up in the user's library folder.
+    -- The status marker lives in the cache rather than beside the book, so
+    -- it never shows up in the user's library folder.
     local work_dir = DataStorage:getDataDir() .. "/cache/annasarchive_download"
     util.makePath(work_dir)
     local tag = (str_field(result.md5) or ""):gsub("[^%w]", "") .. "_" .. os.time()
-    local pidfile = work_dir .. "/" .. tag .. ".pid"
     local statusfile = work_dir .. "/" .. tag .. ".status"
-    os.remove(pidfile)
     os.remove(statusfile)
 
-    -- The status is written under a temporary name and moved into place, so
-    -- the poll never reads a half-written file.
-    local q_status = sh_quote(statusfile)
-    local q_status_tmp = sh_quote(statusfile .. ".tmp")
-    local script = string.format(
-        "wget -q -T %d -t %d --no-check-certificate -O %s %s & echo $! > %s;"
-            .. " wait $!; echo $? > %s; mv %s %s",
-        DOWNLOAD_TIMEOUT, DOWNLOAD_TRIES, sh_quote(part), sh_quote(url),
-        sh_quote(pidfile), q_status_tmp, q_status_tmp, q_status)
-    os.execute("sh -c " .. sh_quote(script) .. " >/dev/null 2>&1 &")
+    local pid = ffiutil.runInSubProcess(function()
+        local status = fetch_to_file(url, part) and 0 or 1
+        -- Written under a temporary name and moved into place, so the poll
+        -- never reads a half-written file.
+        local tmp = statusfile .. ".tmp"
+        local f = io.open(tmp, "w")
+        if f then
+            f:write(status, "\n")
+            f:close()
+            os.rename(tmp, statusfile)
+        end
+    end)
+    if not pid then
+        logger.warn("annasarchive: could not start the download subprocess")
+        UIManager:show(InfoMessage:new{ text = _("Download failed.") })
+        return
+    end
 
     local name = filepath:match("[^/]+$")
     local total = str_field(result.size)
@@ -1645,13 +1686,8 @@ function AnnaPlugin:downloadToFile(result, url, dir, close_results)
     end
 
     local function removeMarkers()
-        os.remove(pidfile)
         os.remove(statusfile)
-    end
-
-    local function killWget()
-        local pid = read_number(pidfile)
-        if pid then os.execute("kill " .. pid .. " 2>/dev/null") end
+        os.remove(statusfile .. ".tmp")
     end
 
     local dialog, poll, shown_text
@@ -1667,7 +1703,7 @@ function AnnaPlugin:downloadToFile(result, url, dir, close_results)
                 text = _("Cancel"),
                 callback = function()
                     cancelled = true
-                    killWget()
+                    ffiutil.terminateSubProcess(pid)
                     UIManager:close(dialog)
                     -- The progress updates were partial refreshes; flush
                     -- their ghosting on the way back to the results.
@@ -1680,20 +1716,28 @@ function AnnaPlugin:downloadToFile(result, url, dir, close_results)
 
     poll = function()
         local status = read_number(statusfile)
+        -- Also reaps the subprocess once it has exited, so it can't linger
+        -- as a zombie.
+        local exited = ffiutil.isSubProcessDone(pid)
 
         if cancelled then
-            -- Wait for wget to actually exit before removing the .part, or
-            -- it could recreate it. Retry the kill in case Cancel came before
-            -- the pidfile existed, and stop waiting after a while.
+            -- Wait for the subprocess to actually exit before removing the
+            -- .part, or it could recreate it. Stop waiting after a while.
             cancel_polls = cancel_polls + 1
-            if status or cancel_polls > 10 then
+            if exited or cancel_polls > 10 then
                 os.remove(part)
                 removeMarkers()
             else
-                killWget()
                 UIManager:scheduleIn(DOWNLOAD_POLL_SECS, poll)
             end
             return
+        end
+
+        -- A subprocess that died without writing a status (killed, or a
+        -- crash) has failed. The status is written just before it exits, so
+        -- read it once more rather than lose a result written in between.
+        if not status and exited then
+            status = read_number(statusfile) or 1
         end
 
         if not status then
@@ -1717,7 +1761,7 @@ function AnnaPlugin:downloadToFile(result, url, dir, close_results)
         removeMarkers()
 
         if status ~= 0 then
-            logger.warn("annasarchive: wget exited with", status)
+            logger.warn("annasarchive: download failed with status", status)
             os.remove(part)
             UIManager:show(InfoMessage:new{ text = _("Download failed.") })
             return
